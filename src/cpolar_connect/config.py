@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from .exceptions import ConfigError
+from .exceptions import ConfigError, PasswordFileError
 from .i18n import _
 
 logger = logging.getLogger(__name__)
@@ -583,6 +583,14 @@ class ConfigManager:
         Priority:
         1. CPOLAR_PASSWORD environment variable
         2. Password stored in the account's .password file
+
+        Returns:
+            The password, or None if there is none
+
+        Raises:
+            PasswordFileError: A password file is there and cannot be read.
+                That is not "no password": the user is told which file it
+                is and why, instead of being told that none was found
         """
         # Try environment variable first
         password = os.getenv("CPOLAR_PASSWORD")
@@ -593,21 +601,39 @@ class ConfigManager:
         if self.password_file.exists():
             try:
                 return self.password_file.read_text(encoding="utf-8").strip()
-            except Exception as e:
-                logger.debug(f"Failed to read password file: {e}")
-                return None
+            except (OSError, UnicodeDecodeError) as e:
+                reason = getattr(e, "strerror", None) or e
+                raise PasswordFileError(
+                    _(
+                        "error.password_unreadable",
+                        path=self.password_file,
+                        error=reason,
+                    )
+                )
 
         return None
 
     def set_password(self, username: str, password: str) -> None:
         """Store password in a file created with owner-only permissions"""
-        try:
-            self._ensure_account_dir()
+
+        def open_file() -> int:
             # O_CREAT with mode 0o600 avoids a transient window where the
             # file exists with umask-default (possibly world-readable) bits
-            fd = os.open(
+            return os.open(
                 self.password_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
             )
+
+        try:
+            self._ensure_account_dir()
+            try:
+                fd = open_file()
+            except PermissionError:
+                # A file that cannot be opened (left without permissions,
+                # say) is replaced: storing the password again is what the
+                # user is told to do about a password file that cannot be
+                # read (PasswordFileError), so it has to work on that file
+                self.password_file.unlink()
+                fd = open_file()
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(password)
             # Normalize permissions for files created by older versions

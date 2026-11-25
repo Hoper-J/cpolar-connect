@@ -136,7 +136,7 @@ cpolar-connect init
 │  端口:       8888
 │  自动连接:   是
 │
-└ 配置完成！运行 'cpolar-connect' 开始连接。
+└ 配置完成！开始连接：cpolar-connect
 ```
 
 #### 2️⃣ 连接服务器
@@ -209,6 +209,17 @@ cpolar-connect status
 | 自动连接 | 是 |
 | 转发端口 | 8888 |
 
+`cpolar-connect -f json status` 输出 JSON，供脚本使用。取不到隧道时 `status` 为 `offline`，原因写在 `error` 字段里，冒号前面的词是固定的：
+
+| `error` 的开头 | 含义 |
+|------|------|
+| `auth_missing` | 没有密码 |
+| `password_unreadable` | 密码文件读不出来 |
+| `auth_failed` | 登录被拒绝 |
+| `tunnel_not_found` | 没有隧道在线，或 `tunnel.name` 指定的那条不在线 |
+| `tunnel_failed` | 控制台读取出错（例如会话过期） |
+| `network_failed` | 网络错误 |
+
 ## 🔒 密码管理
 
 ### 选项 1：初始化时保存（推荐）
@@ -222,6 +233,13 @@ cpolar-connect
 
 ### 选项 3：临时通过环境变量提供
 初始化时密码直接按回车跳过，连接前通过 `CPOLAR_PASSWORD` 环境变量提供。
+
+### 补存或更换密码
+```bash
+cpolar-connect config set-password
+```
+
+只询问密码（输入不回显），先向 cpolar 校验再保存：校验不通过不会保存，原来保存的密码不受影响。初始化时跳过了密码、在 cpolar 网站上改过密码、或密码文件损坏时使用，不必重新运行 `init`。
 
 ## 🛡️ 主机密钥校验
 
@@ -252,7 +270,7 @@ cpc account remove work   # 删除账户（连带清理对应的 SSH 配置块�
 - 账户解析优先级：`-a` 参数 > `CPOLAR_ACCOUNT` 环境变量 > 当前账户 > `default`
 - 旧版单账户配置会在升级后首次运行时自动迁移为 `default` 账户，无需任何操作
 - 注意：`CPOLAR_PASSWORD` 环境变量对所有账户生效，各账户密码不同时请勿使用
-- 多台机器共用同一个 cpolar 账号时，请为每个账户设置 `tunnel.name`（如 `cpc -a work config set tunnel.name ssh`），否则都会连到第一条 SSH 隧道（检测到多条时会提示）。隧道名相同的两台机器无法用 `tunnel.name` 区分，需要在其中一台的 cpolar 配置里给隧道改名
+- 多台机器共用同一个 cpolar 账号时，请为每个账户设置 `tunnel.name`（如 `cpc -a work config set tunnel.name ssh`），否则都会连到第一条 SSH 隧道（检测到多条时会提示，`cpolar-connect doctor` 也会指出没有设置的账户）。隧道名相同的两台机器无法用 `tunnel.name` 区分，需要在其中一台的 cpolar 配置里给隧道改名
 - 已知限制：PyPI 上存在同名的 `cpc` 包（竞赛编程工具）。若你已安装该包，用 pipx/uv tool 安装本工具时会因命令名冲突需要 `--force`；主入口 `cpolar-connect` 不受影响
 
 ## 📚 使用场景
@@ -305,16 +323,47 @@ ssh cpolar-server
 cpolar-connect doctor
 ```
 
-| 检查项 | 说明 |
-|--------|------|
-| 配置文件 | 配置文件完整性 |
-| 密码存储 | 密码是否已保存 |
-| 网络连接 | 网络连通性 |
-| SSH 密钥 | 私钥/公钥是否存在 |
-| SSH 配置 | ~/.ssh/config 配置项 |
-| Cpolar 认证 | 账户验证 |
-| 隧道状态 | 活动隧道检测 |
-| 隧道域名解析 | 隧道域名在当前网络能否解析 |
+| 检查项 | `id` | 说明 |
+|--------|------|------|
+| 配置文件 | `config` | 配置文件能否读取、是否完整 |
+| 密码存储 | `password` | 有没有 cpolar 密码 |
+| 网络连接 | `network` | 能否访问该账户登录的 cpolar 控制台（`cpolar.base_url`） |
+| SSH 私钥 | `ssh_key` | 私钥能否使用（还没有时，首次连接会生成） |
+| SSH 公钥 | `ssh_public_key` | 公钥文件是否存在 |
+| SSH 配置 | `ssh_config` | `~/.ssh/config` 能否读取 |
+| 服务器主机密钥 | `host_key` | 是否已记录服务器的主机密钥 |
+| SSH 命令 | `ssh_command` | 本机有没有 `ssh` 命令 |
+| Cpolar 认证 | `cpolar_auth` | 能否登录 cpolar |
+| 隧道状态 | `tunnel` | 有没有在线的隧道（设置了 `tunnel.name` 时指那一条） |
+| 隧道域名解析 | `tunnel_dns` | 隧道域名在当前网络能否解析 |
+| SSH 服务器 | `ssh_server` | 隧道另一端的 SSH 服务能否连上，主机密钥是否与记录一致 |
+| 密钥登录 | `ssh_login` | 服务器是否接受本机的密钥；还不接受时，首次连接能不能把公钥装上去 |
+
+这 13 行每次都在、顺序不变。另有“隧道选择”（`tunnel_selection`）一行只在有话要说时出现：同一个 cpolar 账号下有多条隧道、隧道同名、或多个账户共用一个登录而没有设置 `tunnel.name`。
+
+- `OK`：正常。`WARN`：不影响连接，但值得知道。`FAIL`：照现在这样连接不上（命令的退出码为 1）。`SKIP`：这一项没有检查，详情里写明缺什么（例如“需要 cpolar 密码”）；它本身不算问题，不影响退出码。
+- 处理办法列在表格下方，每条命令独占一行，可以整行复制。
+- 最后两项会实际连接服务器的 SSH 并尝试登录，但两边都不做任何改动：尚未记录的主机密钥不会被记录，也不会安装公钥。服务器还不接受本机的密钥时，会再连最多两次，查清首次连接靠什么安装公钥：本机另一把服务器已接受的密钥、服务器密码，还是两条路都不通（这时是 `FAIL`，并给出办法）。
+- `cpolar-connect doctor --no-ssh` 跳过这两项，不向服务器发起任何 SSH 连接。
+- 某一项显示“这项检查未能完成（程序内部错误）”时，问题出在程序自身而不是你的环境，详情在表格下方给出的日志文件里。
+
+`cpolar-connect -f json doctor` 输出 JSON，供脚本使用，退出码与表格输出相同：
+
+```json
+{
+  "account": "default",
+  "result": "warnings",
+  "ssh_tested": true,
+  "checks": [
+    {"id": "config", "status": "ok", "name": "配置文件", "message": "配置有效"}
+  ],
+  "advice": [
+    {"text": "连接一次即可：首次连接会安装公钥", "commands": ["cpolar-connect -a default"]}
+  ]
+}
+```
+
+脚本按 `result`（`ok` / `warnings` / `errors`）以及各项检查的 `id` 和 `status`（`ok` / `warning` / `error` / `skipped`）判断，这些取值不随界面语言变化；`name`、`message`、`advice` 是给人看的。`ssh_tested` 表示这次是否连上了服务器的 SSH。输出是纯 ASCII，中文以 `\uXXXX` 转义，任何 JSON 解析器都能还原。
 
 ## ❓ 常见问题
 

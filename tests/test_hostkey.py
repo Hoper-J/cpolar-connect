@@ -102,6 +102,30 @@ class TestAliasHostKeyPolicy:
             original.asbytes()
         )
 
+    def test_a_diagnosis_takes_an_unknown_key_without_recording_it(self, tmp_path):
+        """`doctor` looks and changes nothing: whether to trust the server is
+        settled by the first connection, not by a diagnosis."""
+        known_hosts = tmp_path / "known_hosts"
+        policy = AliasHostKeyPolicy(ALIAS, known_hosts, record=False)
+
+        policy.missing_host_key(None, "1.tcp.cpolar.top", _make_key())
+
+        assert policy.accepted
+        assert not known_hosts.exists()
+
+    def test_a_diagnosis_refuses_a_changed_key_like_any_connection(self, tmp_path):
+        known_hosts = tmp_path / "known_hosts"
+        AliasHostKeyPolicy(ALIAS, known_hosts).missing_host_key(
+            None, "1.tcp.cpolar.top", _make_key()
+        )
+        before = known_hosts.read_text()
+        policy = AliasHostKeyPolicy(ALIAS, known_hosts, record=False)
+
+        with pytest.raises(HostKeyChangedError):
+            policy.missing_host_key(None, "2.tcp.cpolar.top", _make_key())
+
+        assert known_hosts.read_text() == before
+
     def test_key_of_a_type_not_on_record_is_a_changed_key(self, tmp_path):
         """Accepting it would let anyone on the tunnel's path in, simply by
         presenting a key of another type than the one on record. `ssh` treats
@@ -138,6 +162,7 @@ class TestAliasHostKeyPolicy:
         [
             f"{ALIAS} ssh-ed25519",  # cut short
             f"{ALIAS} ssh-ed25519 AAAA",  # decodes, but is no key
+            f"{ALIAS} ssh-ed25519 not-base64!!",
             f"{ALIAS} ssh-nonsense AAAA",
         ],
     )
@@ -154,6 +179,9 @@ class TestAliasHostKeyPolicy:
 
         assert not isinstance(failure.value, HostKeyChangedError)
         assert known_hosts.read_text() == damaged + "\n"
+        # The message says where to look, in words: no Python object in it
+        assert "line 1 is not a host key record" in str(failure.value)
+        assert "Error(" not in str(failure.value)
 
     def test_damaged_hashed_record_is_reported_as_a_problem_with_the_file(
         self, tmp_path
@@ -232,6 +260,27 @@ class TestHostKeyOverARealHandshake:
 
         assert impostor.passwords == []
         assert manager.known_hosts_path.read_text() == before
+
+    def test_connection_test_of_a_diagnosis_records_nothing(
+        self, manager, ssh_server, write_private_key
+    ):
+        """The same test as the connect flow's, but without the first use
+        that puts the server's key on record."""
+        write_private_key(manager.private_key_path)
+        accepted = paramiko.Ed25519Key.from_private_key_file(
+            str(manager.private_key_path)
+        )
+        port, _server = ssh_server([_make_key()], authorized_keys=[accepted])
+
+        assert (
+            manager.test_ssh_connection("127.0.0.1", port, record_host_key=False)
+            is True
+        )
+        assert not manager.known_hosts_path.exists()
+
+        # ...whereas the connect flow's own test is the first use
+        assert manager.test_ssh_connection("127.0.0.1", port) is True
+        assert len(manager.known_hosts_path.read_text().splitlines()) == 1
 
     def test_wrong_password_is_still_just_rejected(self, manager, ssh_server):
         port, server = ssh_server([paramiko.ECDSAKey.generate()])

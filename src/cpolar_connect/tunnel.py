@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
@@ -59,11 +59,23 @@ class TunnelInfo:
         }
 
 
-def selection_warnings(tunnel_info: TunnelInfo, account: str) -> List[str]:
-    """Warnings to show when the choice of tunnel was ambiguous.
+class SelectionWarning(NamedTuple):
+    """Something about the choice of tunnel that the user should know of"""
+
+    text: str  # What was found
+    hint: str  # What to do about it, as a sentence
+    command: Optional[str] = None  # The command in the hint, if it has one
+
+
+def selection_warnings(tunnel_info: TunnelInfo, account: str) -> List[SelectionWarning]:
+    """What to tell the user when the choice of tunnel was ambiguous.
 
     Several machines can share one cpolar account. Tunnels with different
     names are told apart with tunnel.name; identically named ones are not.
+
+    What was found is kept apart from what to do about it: the one is a line
+    of text or a table cell, the other follows it, and a command that stands
+    on a line of its own can be copied whole.
     """
     others = tunnel_info.other_candidates
     duplicates = [name for name in others if name == tunnel_info.name]
@@ -72,24 +84,31 @@ def selection_warnings(tunnel_info: TunnelInfo, account: str) -> List[str]:
     warnings = []
     if duplicates:
         warnings.append(
-            _(
-                "warning.duplicate_tunnel_name",
-                name=tunnel_info.name,
-                count=len(duplicates) + 1,
-                url=tunnel_info.url,
+            SelectionWarning(
+                _(
+                    "warning.duplicate_tunnel_name",
+                    name=tunnel_info.name,
+                    count=len(duplicates) + 1,
+                    url=tunnel_info.url,
+                ),
+                _("hint.rename_tunnel"),
             )
         )
     if alternatives:
+        command = _("hint.set_tunnel_name_command", account=account)
         warnings.append(
-            _(
-                (
-                    "warning.multiple_ssh_tunnels"
-                    if tunnel_info.is_ssh
-                    else "warning.multiple_tcp_tunnels"
+            SelectionWarning(
+                _(
+                    (
+                        "warning.multiple_ssh_tunnels"
+                        if tunnel_info.is_ssh
+                        else "warning.multiple_tcp_tunnels"
+                    ),
+                    chosen=tunnel_info.name,
+                    others=", ".join(alternatives),
                 ),
-                chosen=tunnel_info.name,
-                others=", ".join(alternatives),
-                command=_("hint.set_tunnel_name_command", account=account),
+                _("hint.choose_tunnel", command=command),
+                command,
             )
         )
     return warnings
@@ -161,11 +180,9 @@ class TunnelManager:
         except requests.RequestException as e:
             logger.error(f"Network error while fetching tunnel info: {e}")
             raise NetworkError(_("error.network", error=e))
-        except TunnelError:
-            raise
-        except Exception as e:
-            logger.error(f"Error getting tunnel info: {e}")
-            raise TunnelError(_("error.tunnel", error=e))
+        # Anything else is passed on as it is: a TunnelError from above, and
+        # what the code does not expect, which is a fault of the program
+        # and no finding about the dashboard
 
     def _find_tunnel(
         self,

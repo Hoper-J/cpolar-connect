@@ -100,3 +100,57 @@ def test_commands_in_messages_name_the_account(messages):
         if command.search(text) and key not in COMMANDS_WITHOUT_ACCOUNT
     )
     assert not offending
+
+
+# Not commands for the user to run: a command of the tool's own that failed
+# on the server, and the name of a program that was looked for
+NAMES_A_COMMAND_WITHOUT_ASKING_TO_RUN_IT = {
+    "error.ssh_remote_command_failed",
+    "doctor.command.found",
+    "doctor.command.not_found",
+}
+
+# A command of this tool, from its name to its last word: options, values,
+# {placeholders} and <what the user fills in>, the latter in any language
+OWN_COMMAND = re.compile(r"cpolar-connect(?: (?:<[^<>]+>|[A-Za-z0-9_.{}=-]+))*")
+QUOTES = "'\"`‘’“”「」"
+
+
+def _misplaced_commands(text):
+    """Where in a message a command is not the last thing on its line, or
+    stands in quotes."""
+    misplaced = []
+    for line in text.split("\n"):
+        commands = [m.span() for m in OWN_COMMAND.finditer(line)]
+        commands += [m.span() for m in re.finditer(r"\{command\}", line)]
+        for start, end in commands:
+            if end != len(line) or line[:start].endswith(tuple(QUOTES)):
+                misplaced.append(line[start:])
+    return misplaced
+
+
+@pytest.mark.parametrize("messages", [Messages.EN, Messages.ZH], ids=["en", "zh"])
+def test_commands_in_messages_end_their_line(messages):
+    """A command is there to be copied and run as it stands. Whatever
+    follows it on its line is copied along: a word, a quote, a full stop, a
+    bracket. So it is the last thing on the line, or all of it."""
+    offending = {
+        key: _misplaced_commands(text)
+        for key, text in messages.items()
+        if key not in NAMES_A_COMMAND_WITHOUT_ASKING_TO_RUN_IT
+        and _misplaced_commands(text)
+    }
+    assert not offending
+
+
+@pytest.mark.parametrize("messages", [Messages.EN, Messages.ZH], ids=["en", "zh"])
+def test_command_lines_are_commands_and_nothing_else(messages):
+    """`doctor.cmd.*` are listed for copying, one to a line. A comment after
+    one is run along with it where `#` starts no comment (cmd, and zsh at
+    its prompt)."""
+    commented = sorted(
+        key
+        for key, text in messages.items()
+        if key.startswith("doctor.cmd.") and "#" in text
+    )
+    assert not commented

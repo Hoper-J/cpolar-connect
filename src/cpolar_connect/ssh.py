@@ -15,7 +15,7 @@ import socket
 import stat
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import paramiko
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -26,6 +26,7 @@ from paramiko.hostkeys import HostKeyEntry
 from .config import ACCOUNTS_DIR_NAME, CpolarConfig, resolve_account
 from .exceptions import (
     HostKeyChangedError,
+    KeyFileTooOpenError,
     PasswordLoginUnavailableError,
     ServerUnreachableError,
     SSHError,
@@ -84,6 +85,18 @@ def _reason(error: Exception) -> str:
     if isinstance(error, EOFError):
         return _("error.reason_connection_closed")
     return type(error).__name__
+
+
+def offers_password_login(methods: Iterable[str]) -> bool:
+    """Whether a password can log in, going by the ways of logging in that
+    a server offers (in sshd's words).
+
+    "keyboard-interactive" counts: paramiko answers its question with the
+    password. So does "none", which stands for a server that lets the user
+    in without any credentials: an account without a password, and an
+    empty password is what gets the key installed there.
+    """
+    return bool({"password", "keyboard-interactive", "none"} & set(methods))
 
 
 def _reports_config_file_errors(method):
@@ -185,6 +198,34 @@ def load_private_key(path: Path) -> paramiko.PKey:
     if key is None:
         raise SSHError(_("error.ssh_key_unsupported", path=path))
     return key
+
+
+def require_key_file_ssh_accepts(path: Path) -> None:
+    """Stop if `ssh` would refuse the key file for who can read it.
+
+    ssh ignores a private key of the user's own that group or others can
+    access. paramiko does not look, so the check would pass with a key
+    that `ssh` then does not use. A key owned by someone else (shared
+    through a group) is not judged, by ssh or here. On Windows the
+    access rights are put right instead (see
+    SSHManager._keep_acceptable_to_windows_ssh).
+
+    Raises:
+        KeyFileTooOpenError: The key file is too widely accessible; the
+            error carries the command that puts it right
+    """
+    if platform.system() == "Windows":
+        return
+    try:
+        info = path.stat()
+    except OSError:
+        return
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == os.getuid() and mode & 0o077:
+        raise KeyFileTooOpenError(
+            _("error.ssh_key_too_open", path=path, mode=f"{mode:03o}"),
+            f"chmod 600 {shlex.quote(str(path))}",
+        )
 
 
 def _public_key_line(key: paramiko.PKey) -> str:
@@ -405,11 +446,18 @@ class AliasHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     otherwise get in by presenting just that. A server with a key per type
     still passes, because it is asked for a type that is on record
     (`transport`); `ssh` works the same way.
+
+    With record=False nothing is written: a key that is not on record yet
+    is taken for this one connection and left unrecorded. That is for a
+    diagnosis, which looks and changes nothing; whether to trust the server
+    is settled by the first connection. A key that differs from the record
+    is refused either way.
     """
 
-    def __init__(self, alias: str, known_hosts_path: Path):
+    def __init__(self, alias: str, known_hosts_path: Path, record: bool = True):
         self.alias = alias
         self.known_hosts_path = known_hosts_path
+        self.record = record
         # True once a server key was accepted, i.e. the SSH handshake is done
         self.accepted = False
         self._known: Optional[paramiko.HostKeys] = None
@@ -458,7 +506,9 @@ class AliasHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     def missing_host_key(self, client, hostname, key) -> None:
         recorded = self.recorded_keys()
 
-        if not recorded:
+        if not recorded and not self.record:
+            logger.info(f"Host key for {self.alias} is not on record (left so)")
+        elif not recorded:
             # Trust on first use: record under the alias
             known = self._load()
             known.add(self.alias, key.get_name(), key)
@@ -493,7 +543,15 @@ class AliasHostKeyPolicy(paramiko.MissingHostKeyPolicy):
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    if HostKeyEntry.from_line(line, number) is None:
+                    try:
+                        entry = HostKeyEntry.from_line(line, number)
+                    except Exception as e:
+                        # Key data that cannot be decoded. paramiko's own
+                        # error for it is the line and an exception object
+                        # in a tuple, which is no message for a user
+                        logger.debug(f"{path}, line {number}: {e!r}")
+                        entry = None
+                    if entry is None:
                         raise ValueError(f"line {number} is not a host key record")
                 known.load(str(path))
         except Exception as e:
@@ -577,8 +635,8 @@ class SSHManager:
         self.server_user = config.server_user
         self.key_size = config.ssh_key_size
 
-    def _host_key_policy(self) -> AliasHostKeyPolicy:
-        return AliasHostKeyPolicy(self.host_alias, self.known_hosts_path)
+    def _host_key_policy(self, record: bool = True) -> AliasHostKeyPolicy:
+        return AliasHostKeyPolicy(self.host_alias, self.known_hosts_path, record)
 
     def ensure_ssh_directory(self) -> None:
         """Ensure .ssh directory exists with correct permissions"""
@@ -651,7 +709,12 @@ class SSHManager:
             raise SSHError(_("error.ssh_pubkey_regen_failed", error=e))
 
     def _open_client(
-        self, hostname: str, port: int, timeout: int, **credentials
+        self,
+        hostname: str,
+        port: int,
+        timeout: int,
+        record_host_key: bool = True,
+        **credentials,
     ) -> Optional[paramiko.SSHClient]:
         """Connect and authenticate with the given paramiko credentials.
 
@@ -659,6 +722,10 @@ class SSHManager:
         the host key policy has accepted the server, the SSH handshake is
         complete, so what goes wrong afterwards concerns the credentials,
         unless the connection itself broke.
+
+        Args:
+            record_host_key: False leaves a host key that is not on record
+                yet unrecorded (see AliasHostKeyPolicy)
 
         Returns:
             The connected client, or None when the server was reached but
@@ -674,7 +741,7 @@ class SSHManager:
             SSHError: The connection was lost while authenticating, or the
                 local host key file is unusable
         """
-        policy = self._host_key_policy()
+        policy = self._host_key_policy(record_host_key)
         policy.recorded_keys()  # an unusable host key file stops the run here
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(policy)
@@ -699,7 +766,7 @@ class SSHManager:
             if (
                 isinstance(e, paramiko.BadAuthenticationType)
                 and credentials.get("password") is not None
-                and not {"password", "keyboard-interactive"} & set(e.allowed_types)
+                and not offers_password_login(e.allowed_types)
             ):
                 # Not a wrong password: the server takes none at all
                 logger.error(f"Password login not offered by the server: {e}")
@@ -710,12 +777,128 @@ class SSHManager:
                     ),
                     self.public_key_path,
                 )
-            if isinstance(e, paramiko.AuthenticationException):
-                logger.warning(f"SSH authentication failed: {e}")
+            error = self._failed_connection(e, policy, hostname, port)
+            if error is None:
                 return None
-            if policy.accepted and isinstance(e, OSError):
-                # A reset or a timeout says nothing about the credentials
-                logger.error(f"Connection lost while authenticating: {e}")
+            raise error
+
+    def _failed_connection(
+        self,
+        e: Exception,
+        policy: AliasHostKeyPolicy,
+        hostname: str,
+        port: int,
+    ) -> Optional[SSHError]:
+        """What a failed attempt to connect and log in comes to, by the phase
+        it failed in (see _open_client).
+
+        Returns:
+            None when the server was reached and refused the login;
+            otherwise the error to raise
+        """
+        if isinstance(e, paramiko.AuthenticationException):
+            logger.warning(f"SSH authentication failed: {e}")
+            return None
+        if policy.accepted and isinstance(e, OSError):
+            # A reset or a timeout says nothing about the credentials
+            logger.error(f"Connection lost while authenticating: {e}")
+            return SSHError(
+                _(
+                    "error.ssh_connection_lost",
+                    hostname=hostname,
+                    port=port,
+                    error=_reason(e),
+                )
+            )
+        if policy.accepted:
+            logger.warning(f"SSH authentication failed: {e}")
+            return None
+        logger.error(f"SSH connection to {hostname}:{port} failed: {e}")
+        if isinstance(e, socket.gaierror):
+            # The name does not resolve here. That is this network's DNS
+            # (some do not resolve tunnel host names), not the server
+            return ServerUnreachableError(
+                _("error.ssh_host_unresolved", hostname=hostname, error=_reason(e))
+            )
+        message = (
+            "error.ssh_unreachable"
+            if isinstance(e, (OSError, EOFError))
+            else "error.ssh_handshake_failed"
+        )
+        return ServerUnreachableError(
+            _(message, hostname=hostname, port=port, error=_reason(e))
+        )
+
+    def login_methods(
+        self,
+        hostname: str,
+        port: int,
+        timeout: int = 10,
+        record_host_key: bool = True,
+    ) -> List[str]:
+        """Ask the server which ways of logging in it offers this user.
+
+        Nothing is offered to it. It is sent the "none" request, which a
+        server answers with the methods that can continue ("publickey",
+        "password", "keyboard-interactive": sshd's words). This is asked
+        before the user is asked for the server password, which is of no
+        use on a server that takes none. On a connection of its own: a
+        connection on which keys were refused may be closed by then.
+
+        Args:
+            record_host_key: As for test_ssh_connection
+
+        Returns:
+            The methods, in the server's order; ["none"] if the server lets
+            the user in without any credentials (an account without a
+            password, on a server that permits that)
+
+        Raises:
+            HostKeyChangedError: The server host key changed
+            ServerUnreachableError: The server cannot be reached
+            SSHError: The connection was lost before the server answered,
+                or the local host key file is unusable
+        """
+        policy = self._host_key_policy(record_host_key)
+        policy.recorded_keys()  # an unusable host key file stops the run here
+        ssh = paramiko.SSHClient()
+        ssh.set_missing_host_key_policy(policy)
+        try:
+            try:
+                ssh.connect(
+                    hostname=hostname,
+                    port=port,
+                    username=self.server_user,
+                    timeout=timeout,
+                    transport_factory=policy.transport,
+                    allow_agent=False,
+                    look_for_keys=False,
+                )
+            except SSHError:
+                # Raised by the host key policy; includes HostKeyChangedError
+                raise
+            except Exception as e:
+                # With nothing to log in with, paramiko gives up once the
+                # SSH session stands, and leaves the session open: that is
+                # the "refused login" this is after. Anything else is a
+                # connection that failed
+                error = self._failed_connection(e, policy, hostname, port)
+                if error is not None:
+                    raise error
+            else:
+                return ["none"]
+
+            transport = ssh.get_transport()
+            try:
+                if transport is None:
+                    raise EOFError()
+                remaining = transport.auth_none(self.server_user)
+            except paramiko.BadAuthenticationType as e:
+                logger.info(f"The server offers these logins: {e.allowed_types}")
+                return list(e.allowed_types)
+            except (paramiko.SSHException, OSError, EOFError) as e:
+                # No answer to go by: the session ended instead
+                logger.error(f"Connection lost while asking for login methods: {e}")
                 raise SSHError(
                     _(
                         "error.ssh_connection_lost",
@@ -724,26 +907,19 @@ class SSHManager:
                         error=_reason(e),
                     )
                 )
-            if policy.accepted:
-                logger.warning(f"SSH authentication failed: {e}")
-                return None
-            logger.error(f"SSH connection to {hostname}:{port} failed: {e}")
-            if isinstance(e, socket.gaierror):
-                # The name does not resolve here. That is this network's DNS
-                # (some do not resolve tunnel host names), not the server
-                raise ServerUnreachableError(
-                    _("error.ssh_host_unresolved", hostname=hostname, error=_reason(e))
-                )
-            message = (
-                "error.ssh_unreachable"
-                if isinstance(e, (OSError, EOFError))
-                else "error.ssh_handshake_failed"
-            )
-            raise ServerUnreachableError(
-                _(message, hostname=hostname, port=port, error=_reason(e))
-            )
+            # No error: the user was let in (nothing is still to come), or
+            # the server named what it wants on top of this
+            return list(remaining) or ["none"]
+        finally:
+            ssh.close()
 
-    def test_ssh_connection(self, hostname: str, port: int, timeout: int = 10) -> bool:
+    def test_ssh_connection(
+        self,
+        hostname: str,
+        port: int,
+        timeout: int = 10,
+        record_host_key: bool = True,
+    ) -> bool:
         """
         Test key authentication the way the generated ssh config performs it
 
@@ -757,6 +933,10 @@ class SSHManager:
             hostname: Remote hostname
             port: SSH port
             timeout: Connection timeout in seconds
+            record_host_key: False for a test that changes nothing (the
+                diagnosis of `doctor`): a host key that is not on record
+                yet is not recorded. One that differs from the record is
+                refused either way
 
         Returns:
             True if the server accepts one of those keys; False if the
@@ -774,19 +954,25 @@ class SSHManager:
         except FileNotFoundError:
             key = None
         else:
-            self._require_key_file_ssh_accepts()
+            require_key_file_ssh_accepts(self.private_key_path)
 
         if key is None:
             # Nothing to offer yet: still make sure the server is there, so a
             # network problem is not mistaken for a first connection
             client = self._open_client(
-                hostname, port, timeout, allow_agent=False, look_for_keys=False
+                hostname,
+                port,
+                timeout,
+                record_host_key,
+                allow_agent=False,
+                look_for_keys=False,
             )
         else:
             client = self._open_client(
                 hostname,
                 port,
                 timeout,
+                record_host_key,
                 pkey=key,
                 allow_agent=_ssh_offers_agent_keys(self.server_user, hostname, port),
                 look_for_keys=False,
@@ -797,35 +983,6 @@ class SSHManager:
         client.close()
         logger.info("SSH key authentication successful")
         return True
-
-    def _require_key_file_ssh_accepts(self) -> None:
-        """Stop if `ssh` would refuse the key file for who can read it.
-
-        ssh ignores a private key of the user's own that group or others can
-        access. paramiko does not look, so the check would pass with a key
-        that `ssh` then does not use. A key owned by someone else (shared
-        through a group) is not judged, by ssh or here. On Windows the
-        access rights are put right instead: _keep_acceptable_to_windows_ssh.
-
-        Raises:
-            SSHError: The key file is too widely accessible
-        """
-        if platform.system() == "Windows":
-            return
-        try:
-            info = self.private_key_path.stat()
-        except OSError:
-            return
-        mode = stat.S_IMODE(info.st_mode)
-        if info.st_uid == os.getuid() and mode & 0o077:
-            raise SSHError(
-                _(
-                    "error.ssh_key_too_open",
-                    path=self.private_key_path,
-                    mode=f"{mode:03o}",
-                    command=f"chmod 600 {shlex.quote(str(self.private_key_path))}",
-                )
-            )
 
     def _public_key_to_install(self) -> str:
         """The line of the .pub file, checked against the private key.
@@ -1076,6 +1233,58 @@ class SSHManager:
                 password would not help with either
         """
         return self._upload_public_key(hostname, port, password=None)
+
+    def existing_keys_accepted(
+        self,
+        hostname: str,
+        port: int,
+        timeout: int = 10,
+        record_host_key: bool = True,
+    ) -> bool:
+        """Whether a key the user already has logs in: one held by
+        ssh-agent, or a default key file (~/.ssh/id_*).
+
+        Those are the keys by way of which a first connection installs the
+        account's key (upload_public_key_with_existing_keys), offered here
+        the same way. For a diagnosis: nothing is installed.
+
+        Args:
+            record_host_key: As for test_ssh_connection
+
+        Raises:
+            HostKeyChangedError: The server host key changed
+            SSHError: The server cannot be reached
+        """
+        client = self._open_client(
+            hostname,
+            port,
+            timeout,
+            record_host_key,
+            allow_agent=True,
+            look_for_keys=True,
+        )
+        if client is None:
+            return False
+        client.close()
+        return True
+
+    def require_password_login(self, hostname: str, port: int) -> None:
+        """Make sure that the server takes passwords, before the user is
+        asked for the server password.
+
+        Raises:
+            PasswordLoginUnavailableError: The server takes none, so no
+                password can get the key installed
+            HostKeyChangedError: The server host key changed
+            SSHError: The server cannot be reached, or did not answer
+        """
+        methods = self.login_methods(hostname, port)
+        if not offers_password_login(methods):
+            logger.error(f"Password login not offered by the server: {methods}")
+            raise PasswordLoginUnavailableError(
+                _("error.ssh_password_login_unavailable", methods=", ".join(methods)),
+                self.public_key_path,
+            )
 
     def _ssh_options(self) -> List[Tuple[str, str]]:
         """What `ssh` is told besides where to connect, as (name, value).

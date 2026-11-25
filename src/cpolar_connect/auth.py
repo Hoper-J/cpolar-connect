@@ -84,7 +84,11 @@ class CpolarAuth:
         except requests.RequestException as e:
             logger.error(f"Network error while getting login page: {e}")
             raise NetworkError(_("error.network", error=e))
-        except Exception as e:
+        except AuthenticationError as e:
+            # A login page without the token. Nothing else is caught here:
+            # what the code does not expect is a fault of the program, and
+            # "Authentication error" would send the user off to check
+            # credentials that are in order
             logger.error(f"Error getting CSRF token: {e}")
             raise AuthenticationError(_("error.auth", error=e))
 
@@ -171,11 +175,9 @@ class CpolarAuth:
         except requests.RequestException as e:
             logger.error(f"Network error during login: {e}")
             raise NetworkError(_("error.network", error=e))
-        except (AuthenticationError, NetworkError):
-            raise
-        except Exception as e:
-            logger.error(f"Unexpected error during login: {e}")
-            raise AuthenticationError(_("error.auth", error=e))
+        # Anything else is passed on as it is: an AuthenticationError or a
+        # NetworkError from above, and what the code does not expect, which
+        # is a fault of the program and no finding about the credentials
 
     def _verify_authentication(self, response: requests.Response) -> bool:
         """

@@ -113,3 +113,52 @@ class TestLoginErrors:
 
         with pytest.raises(NetworkError):
             auth.login(username="user@example.com", password="secret")
+
+
+def _fault(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+class _LoginPage:
+    """What the dashboard answers a request for its login page with."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def raise_for_status(self):
+        pass
+
+
+class TestFaultsOfTheProgram:
+    """A rejected login sends the user off to check their credentials. What
+    the code did not expect says nothing about those: it is passed on as it
+    is, to be reported as an internal error."""
+
+    def test_fault_during_login_is_not_an_authentication_error(self, monkeypatch):
+        auth = CpolarAuth()
+        monkeypatch.setattr(auth, "get_csrf_token", _fault)
+
+        with pytest.raises(RuntimeError):
+            auth.login(username="user@example.com", password="secret")
+
+    def test_fault_while_reading_the_login_page_is_not_one_either(self, monkeypatch):
+        auth = CpolarAuth()
+        monkeypatch.setattr(auth.session, "get", lambda *a, **k: _LoginPage(""))
+        monkeypatch.setattr("cpolar_connect.auth.BeautifulSoup", _fault)
+
+        with pytest.raises(RuntimeError):
+            auth.get_csrf_token()
+
+    def test_login_page_without_a_token_keeps_its_words(self, monkeypatch):
+        """That one is expected, and reported as before."""
+        auth = CpolarAuth()
+        page = _LoginPage("<html><form></form></html>")
+        monkeypatch.setattr(auth.session, "get", lambda *a, **k: page)
+
+        with pytest.raises(AuthenticationError) as error:
+            auth.get_csrf_token()
+
+        assert str(error.value) == (
+            "Authentication error: Unable to find CSRF token. "
+            "The login page structure may have changed."
+        )

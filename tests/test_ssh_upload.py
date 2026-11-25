@@ -24,6 +24,7 @@ from cpolar_connect import ssh as ssh_module
 from cpolar_connect.config import CpolarConfig
 from cpolar_connect.exceptions import (
     HostKeyChangedError,
+    KeyFileTooOpenError,
     PasswordLoginUnavailableError,
     ServerUnreachableError,
     SSHError,
@@ -31,6 +32,7 @@ from cpolar_connect.exceptions import (
 )
 from cpolar_connect.ssh import SSHManager, _is_authorized
 from cpolar_connect.ssh import _ssh_offers_agent_keys as real_ssh_offers_agent_keys
+from cpolar_connect.ssh import offers_password_login
 
 # What the fake server presents once the SSH handshake completes
 HOST_KEY = paramiko.ECDSAKey.generate()
@@ -1344,6 +1346,200 @@ class TestServerThatStopsAnswering:
         assert time.monotonic() - started < 20
 
 
+class TestKeysTheUserAlreadyHas:
+    """A first connection installs the account's key by way of a key that
+    the server knows already: one held by ssh-agent, or a default key file.
+    A diagnosis asks whether there is such a key, and installs nothing."""
+
+    @pytest.fixture
+    def default_key(self, tmp_path, write_private_key):
+        """~/.ssh/id_ed25519, where ssh and paramiko look by themselves."""
+        path = tmp_path / ".ssh" / "id_ed25519"
+        path.parent.mkdir(exist_ok=True)
+        write_private_key(path)
+        return paramiko.Ed25519Key.from_private_key_file(str(path))
+
+    def test_default_key_file_that_the_server_knows_logs_in(
+        self, manager, ssh_server, default_key
+    ):
+        port, server = ssh_server(
+            [paramiko.ECDSAKey.generate()],
+            accept_commands=True,
+            authorized_keys=[default_key],
+        )
+
+        assert manager.existing_keys_accepted("127.0.0.1", port) is True
+
+        # Asked, and nothing done there: no command was run
+        assert server.commands == []
+
+    def test_key_the_server_does_not_know_does_not(
+        self, manager, ssh_server, default_key
+    ):
+        port, _server = ssh_server(
+            [paramiko.ECDSAKey.generate()],
+            authorized_keys=[paramiko.ECDSAKey.generate()],  # someone else's
+        )
+
+        assert manager.existing_keys_accepted("127.0.0.1", port) is False
+
+    def test_no_key_at_all_is_no_key_that_logs_in(self, manager, ssh_server):
+        """No ssh-agent and no default key file: nothing to try."""
+        port, _server = ssh_server([paramiko.ECDSAKey.generate()])
+
+        assert manager.existing_keys_accepted("127.0.0.1", port) is False
+
+    def test_diagnosis_leaves_the_host_key_unrecorded(
+        self, manager, ssh_server, default_key
+    ):
+        port, _server = ssh_server(
+            [paramiko.ECDSAKey.generate()], authorized_keys=[default_key]
+        )
+
+        manager.existing_keys_accepted("127.0.0.1", port, record_host_key=False)
+
+        assert not manager.known_hosts_path.exists()
+
+
+class TestWhatTheServerTakes:
+    """Before the user is asked for the server password: does the server
+    take one at all? Asked of the server itself, without offering it
+    anything."""
+
+    @pytest.mark.parametrize(
+        "offers, methods",
+        [
+            (None, ["password"]),
+            ("publickey", ["publickey"]),
+            ("publickey,keyboard-interactive", ["publickey", "keyboard-interactive"]),
+        ],
+    )
+    def test_server_is_asked_which_ways_of_logging_in_it_offers(
+        self, manager, ssh_server, offers, methods
+    ):
+        port, server = ssh_server([paramiko.ECDSAKey.generate()], offers=offers)
+
+        assert manager.login_methods("127.0.0.1", port) == methods
+
+        # Asked, not tried: no password went there, and one connection did
+        assert server.passwords == []
+        assert server.connections == 1
+
+    def test_server_that_lets_the_user_in_without_credentials_says_so(
+        self, manager, ssh_server
+    ):
+        """sshd answers the question itself for an account without a
+        password, where empty passwords are permitted: it lets the user in."""
+        port, _server = ssh_server([paramiko.ECDSAKey.generate()], offers="none")
+
+        assert manager.login_methods("127.0.0.1", port) == ["none"]
+
+    @pytest.mark.parametrize(
+        "methods, takes_a_password",
+        [
+            (["publickey", "password"], True),
+            (["publickey", "keyboard-interactive"], True),
+            (["none"], True),
+            (["publickey"], False),
+            (["publickey", "gssapi-with-mic"], False),
+            ([], False),
+        ],
+    )
+    def test_which_answers_mean_that_a_password_can_log_in(
+        self, methods, takes_a_password
+    ):
+        """paramiko answers keyboard-interactive with the password; and where
+        nothing is asked for, the empty password is the one that works."""
+        assert offers_password_login(methods) is takes_a_password
+
+    def test_asking_is_a_connection_like_any_other_to_the_host_key_check(
+        self, manager, ssh_server
+    ):
+        """First use records the key; a diagnosis records nothing; and a
+        server that presents another key than the one on record is not
+        asked anything."""
+        port, _server = ssh_server([paramiko.ECDSAKey.generate()])
+
+        manager.login_methods("127.0.0.1", port, record_host_key=False)
+        assert not manager.known_hosts_path.exists()
+
+        manager.login_methods("127.0.0.1", port)
+        assert len(manager.known_hosts_path.read_text().splitlines()) == 1
+
+        impostor_port, impostor = ssh_server([paramiko.ECDSAKey.generate()])
+        with pytest.raises(HostKeyChangedError):
+            manager.login_methods("127.0.0.1", impostor_port)
+
+    def test_asking_a_server_that_is_not_there_says_that(self, manager):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.close()  # nothing listens there any more
+
+        with pytest.raises(ServerUnreachableError, match="Cannot reach"):
+            manager.login_methods("127.0.0.1", port)
+
+    def test_connection_that_ends_instead_of_an_answer_is_reported_as_lost(
+        self, monkeypatch, manager
+    ):
+        """Not "the server takes no passwords": nothing was learned."""
+
+        class Transport:
+            def auth_none(self, username):
+                raise EOFError()
+
+        client_cls = make_fake_client_class(
+            connect_error=paramiko.SSHException("No authentication methods available")
+        )
+        monkeypatch.setattr(client_cls, "get_transport", lambda self: Transport())
+        monkeypatch.setattr(paramiko, "SSHClient", client_cls)
+
+        with pytest.raises(SSHError, match="lost during authentication") as failure:
+            manager.login_methods("host", 22)
+
+        assert not isinstance(failure.value, PasswordLoginUnavailableError)
+        assert client_cls.instances[0].closed
+
+    def test_answer_that_names_what_is_still_to_come_is_not_a_login(
+        self, monkeypatch, manager
+    ):
+        """paramiko returns the methods instead of raising when the server
+        calls the request a partial success. That is not "let in"."""
+
+        class Transport:
+            def auth_none(self, username):
+                return ["publickey"]
+
+        client_cls = make_fake_client_class(
+            connect_error=paramiko.SSHException("No authentication methods available")
+        )
+        monkeypatch.setattr(client_cls, "get_transport", lambda self: Transport())
+        monkeypatch.setattr(paramiko, "SSHClient", client_cls)
+
+        assert manager.login_methods("host", 22) == ["publickey"]
+
+    def test_user_is_not_asked_for_a_password_the_server_would_not_take(
+        self, manager, ssh_server
+    ):
+        """Typical for cloud servers. The error is the one a password typed
+        in vain ends in, with the public key to install by hand."""
+        port, server = ssh_server([paramiko.ECDSAKey.generate()], offers="publickey")
+
+        with pytest.raises(PasswordLoginUnavailableError, match="publickey") as e:
+            manager.require_password_login("127.0.0.1", port)
+
+        assert e.value.public_key_path == manager.public_key_path
+        assert server.passwords == []
+
+    @pytest.mark.parametrize("offers", [None, "publickey,keyboard-interactive", "none"])
+    def test_server_that_takes_passwords_lets_the_question_be_asked(
+        self, manager, ssh_server, offers
+    ):
+        port, _server = ssh_server([paramiko.ECDSAKey.generate()], offers=offers)
+
+        manager.require_password_login("127.0.0.1", port)  # raises nothing
+
+
 @pytest.mark.posix_only
 class TestKeyFileOthersCanRead:
     """ssh ignores a private key of the user's own that group or others can
@@ -1360,10 +1556,15 @@ class TestKeyFileOthersCanRead:
     def test_key_ssh_would_refuse_is_reported_with_the_fix(self, manager, server, mode):
         manager.private_key_path.chmod(mode)
 
-        with pytest.raises(SSHError, match="chmod 600") as failure:
+        with pytest.raises(KeyFileTooOpenError) as failure:
             manager.test_ssh_connection("host", 22)
 
+        # What is wrong, and apart from it the command that puts it right:
+        # shown on a line of its own, it can be copied whole
         assert str(manager.private_key_path) in str(failure.value)
+        assert f"mode {mode:03o}" in str(failure.value)
+        assert "chmod" not in str(failure.value)
+        assert failure.value.command == f"chmod 600 {manager.private_key_path}"
         assert server.instances == []  # found before anything is sent
 
     @pytest.mark.parametrize("mode", [0o600, 0o400])

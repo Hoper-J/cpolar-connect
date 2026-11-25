@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from cpolar_connect import cli as cli_module
 from cpolar_connect.config import ConfigManager
+from cpolar_connect.exceptions import NetworkError, TunnelError, TunnelNotFoundError
 from cpolar_connect.tunnel import TunnelInfo
 
 
@@ -53,6 +54,7 @@ class FakeSSHManager:
 
     existing_keys_result = None  # set per-test
     connect_calls = []
+    asked_about_passwords = []  # the servers that were asked whether they take one
 
     def __init__(self, config, known_hosts_path=None):
         self.private_key_path = Path("/fake/id_rsa_cpolar")
@@ -68,6 +70,9 @@ class FakeSSHManager:
 
     def upload_public_key_with_existing_keys(self, hostname, port):
         return FakeSSHManager.existing_keys_result
+
+    def require_password_login(self, hostname, port):
+        FakeSSHManager.asked_about_passwords.append((hostname, port))
 
     def upload_public_key(self, hostname, port, password):
         FakeSSHManager.password_used = password
@@ -101,6 +106,7 @@ def connect_env(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(cli_module, "TunnelManager", FakeTunnelManager)
     monkeypatch.setattr(cli_module, "SSHManager", FakeSSHManager)
     FakeSSHManager.connect_calls = []
+    FakeSSHManager.asked_about_passwords = []
     FakeSSHManager.password_used = None
     FakeTunnelManager.requested_name = None
     FakeTunnelManager.tunnel_name = None
@@ -124,6 +130,7 @@ def test_existing_keys_success_skips_password_prompt(connect_env, monkeypatch):
     assert FakeSSHManager.password_used is None  # password path never used
     # ...and nothing along the way claims that a password is needed
     assert "password" not in result.output.lower()
+    assert FakeSSHManager.asked_about_passwords == []  # no question about one
 
 
 def test_existing_keys_failure_falls_back_to_password(connect_env, monkeypatch):
@@ -138,6 +145,43 @@ def test_existing_keys_failure_falls_back_to_password(connect_env, monkeypatch):
     assert result.exit_code == 0, result.output
     assert FakeSSHManager.password_used == "server-pass"
     assert FakeSSHManager.connect_calls
+    # The server was asked first whether it takes a password at all
+    assert FakeSSHManager.asked_about_passwords == [("1.tcp.cpolar.top", 12345)]
+
+
+def test_server_that_takes_no_passwords_ends_the_run_before_the_prompt(
+    connect_env, monkeypatch
+):
+    """The keys the user has are not accepted, and the server offers no
+    password login (cloud servers, typically). A password typed there comes
+    to nothing: the run ends with what does work, without asking for one."""
+    from cpolar_connect.exceptions import PasswordLoginUnavailableError
+
+    public_key = Path("/fake/id_rsa_cpolar.pub")
+    FakeSSHManager.existing_keys_result = None
+
+    def takes_none(self, hostname, port):
+        raise PasswordLoginUnavailableError(
+            "The server does not accept password logins (it offers: publickey)",
+            public_key,
+        )
+
+    monkeypatch.setattr(FakeSSHManager, "require_password_login", takes_none)
+    monkeypatch.setattr(cli_module.Prompts, "password", _fail_if_prompted)
+
+    result = CliRunner().invoke(cli_module.cli, ["-y"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "does not accept password logins (it offers: publickey)" in result.output
+    assert f"Add the line in {public_key} to" in result.output
+    assert (
+        "cpolar-connect -a default config set ssh.key_path <private key>\n"
+        in result.output
+    )
+    # Nothing on the way says that a password is what is needed
+    assert "password required" not in result.output
+    assert not FakeSSHManager.connect_calls
 
 
 def test_tunnel_not_found_shows_server_commands(connect_env, monkeypatch):
@@ -194,6 +238,31 @@ def test_unreachable_ssh_aborts_without_password_prompt(connect_env, monkeypatch
     assert not FakeSSHManager.connect_calls
 
 
+def test_key_file_others_can_read_is_followed_by_the_command_to_run(
+    connect_env, monkeypatch
+):
+    """The error says what is wrong; what puts it right follows on a line of
+    its own, like every other hint, and in quiet mode too."""
+    from cpolar_connect.exceptions import KeyFileTooOpenError
+
+    def refused(self, hostname, port, timeout=10):
+        raise KeyFileTooOpenError(
+            "SSH private key /keys/id can be read by other users (mode 644)",
+            "chmod 600 /keys/id",
+        )
+
+    monkeypatch.setattr(FakeSSHManager, "test_ssh_connection", refused)
+    monkeypatch.setattr(cli_module.Prompts, "password", _fail_if_prompted)
+
+    result = CliRunner().invoke(cli_module.cli, ["-y", "-q"])
+
+    assert result.exit_code == 1
+    error, hint = result.output.splitlines()
+    assert error.endswith("can be read by other users (mode 644)")
+    assert hint == "│  Make it yours alone: chmod 600 /keys/id"
+    assert not FakeSSHManager.connect_calls
+
+
 def test_configured_tunnel_name_is_requested(connect_env):
     """Each account can target its own machine's tunnel by name."""
     FakeSSHManager.existing_keys_result = True
@@ -214,7 +283,11 @@ def test_multiple_ssh_tunnels_warn_with_fix_command(connect_env):
 
     assert result.exit_code == 0, result.output
     assert "several SSH tunnels" in result.output
-    assert "cpolar-connect -a default config set tunnel.name" in result.output
+    # What to do follows the warning on a line of its own
+    assert (
+        "│  To choose one: "
+        "cpolar-connect -a default config set tunnel.name <tunnel name>"
+    ) in result.output.splitlines()
 
 
 def test_same_named_tunnels_warn_without_tunnel_name_advice(connect_env):
@@ -377,8 +450,12 @@ def test_server_without_password_logins_gets_the_way_out(monkeypatch, connect_en
 
     assert result.exit_code == 1
     assert "does not accept password logins" in result.output
-    assert "cpolar-connect -a default config set ssh.key_path" in result.output
-    assert f"add the line in {public_key} to" in result.output
+    assert f"Add the line in {public_key} to" in result.output
+    # The command ends its line: what follows would be copied along with it
+    assert (
+        "cpolar-connect -a default config set ssh.key_path <private key>\n"
+        in result.output
+    )
     assert not FakeSSHManager.connect_calls
 
 
@@ -547,6 +624,66 @@ def test_status_json_reports_the_tunnel(connect_env):
     ]
 
 
+@pytest.mark.parametrize(
+    "error, label",
+    [
+        (TunnelNotFoundError("No active tunnel found"), "tunnel_not_found"),
+        (TunnelError("Session expired"), "tunnel_failed"),
+        (NetworkError("Network error: timed out"), "network_failed"),
+    ],
+    ids=["no tunnel", "dashboard unreadable", "network"],
+)
+def test_status_json_names_what_went_wrong_after_the_login(
+    connect_env, monkeypatch, error, label
+):
+    """Scripts go by the word before the colon. A session that expired or a
+    tunnel address that makes no sense is not the network's doing: a script
+    that waits and retries on `network_failed` would wait for nothing."""
+    _raise_from_tunnel_lookup(monkeypatch, error)
+
+    result = CliRunner().invoke(cli_module.cli, ["-f", "json", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["error"] == f"{label}: {error}"
+
+
+def test_status_does_not_call_an_unreadable_dashboard_a_network_error(
+    connect_env, monkeypatch, last_column
+):
+    _raise_from_tunnel_lookup(monkeypatch, TunnelError("Session expired"))
+
+    result = CliRunner().invoke(cli_module.cli, ["status"])
+
+    assert result.exit_code == 0, result.output
+    shown = last_column(result.output)
+    assert "Sessionexpired" in shown
+    assert "Networkerror" not in shown
+
+
+@pytest.mark.parametrize(
+    "error, tunnel_row",
+    [
+        (TunnelNotFoundError("No active tunnel found"), "Notonline"),
+        (TunnelError("Session expired"), "Unknown"),
+        (NetworkError("Network error: timed out"), "Unknown"),
+    ],
+    ids=["no tunnel", "dashboard unreadable", "network"],
+)
+def test_status_does_not_say_not_authenticated_after_a_login_that_worked(
+    connect_env, monkeypatch, last_column, error, tunnel_row
+):
+    """The login went through: what is missing is the tunnel, and the table
+    must not send the user off to look at their password."""
+    _raise_from_tunnel_lookup(monkeypatch, error)
+
+    result = CliRunner().invoke(cli_module.cli, ["status"])
+
+    assert result.exit_code == 0, result.output
+    shown = last_column(result.output)
+    assert f"default{tunnel_row}--cpolar-server" in shown
+    assert "notauthenticated" not in shown
+
+
 def test_missing_config_names_the_account_in_the_command(connect_env):
     """As printed, `cpolar-connect init` would set up the current account."""
     result = CliRunner().invoke(cli_module.cli, ["-a", "work", "-y"])
@@ -568,7 +705,8 @@ def test_missing_password_names_the_account_in_the_command(connect_env):
     result = CliRunner().invoke(cli_module.cli, ["-a", "work", "-y"])
 
     assert result.exit_code == 1
-    assert "cpolar-connect -a work init" in result.output
+    # The password is what is missing: one question, not all of `init`
+    assert "cpolar-connect -a work config set-password\n" in result.output
 
 
 def _set_up_without_connecting(account_args):
@@ -582,7 +720,7 @@ def test_closing_message_gives_the_plain_command_for_the_current_account(connect
     result = _set_up_without_connecting([])
 
     assert result.exit_code == 0, result.output
-    assert "Run 'cpolar-connect' to connect" in result.output
+    assert "To connect: cpolar-connect\n" in result.output
 
 
 def test_closing_message_names_an_account_that_is_not_the_current_one(connect_env):
@@ -600,7 +738,7 @@ def test_closing_message_names_an_account_that_is_not_the_current_one(connect_en
     result = _set_up_without_connecting(["-a", "work"])
 
     assert result.exit_code == 0, result.output
-    assert "Run 'cpolar-connect -a work' to connect" in result.output
+    assert "To connect: cpolar-connect -a work\n" in result.output
 
 
 # What a run that does not get through leaves in ~/.ssh/config (issue #3).
@@ -766,6 +904,34 @@ def test_first_connection_given_up_at_the_password_prompt_leaves_no_host_block(
     assert not (tmp_path / ".ssh" / "config").exists()
 
 
+def test_first_connection_to_a_server_that_takes_no_passwords_asks_for_none(
+    connect_env, monkeypatch, tmp_path, ssh_server
+):
+    """The whole of it, with a server on the loopback interface that offers
+    public key logins only and knows no key of this machine: the key pair is
+    made, the server is asked what it takes, and the run ends with the
+    public key to install by hand. No prompt, no password sent anywhere,
+    and nothing left behind in ~/.ssh/config."""
+    from cpolar_connect.ssh import SSHManager
+
+    monkeypatch.setattr(cli_module, "SSHManager", SSHManager)
+    port, server = ssh_server([paramiko.ECDSAKey.generate()], offers="publickey")
+    FakeTunnelManager.address = ("127.0.0.1", port)
+    monkeypatch.setattr(cli_module.Prompts, "password", _fail_if_prompted)
+
+    result = CliRunner().invoke(cli_module.cli, ["-y"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert "does not accept password logins (it offers: publickey)" in result.output
+    # The file that the hint points at is there by now
+    public_key = tmp_path / ".ssh" / "id_rsa_cpolar.pub"
+    assert f"Add the line in {public_key} to" in result.output
+    assert public_key.read_text(encoding="utf-8").startswith("ssh-rsa ")
+    assert server.passwords == []
+    assert not (tmp_path / ".ssh" / "config").exists()
+
+
 def _config_file_is_unusable(manager):
     """A directory where the file should be: no reading it, no writing it."""
     manager.ssh_config_path.unlink()
@@ -807,3 +973,156 @@ def test_ssh_config_that_cannot_be_written_does_not_hide_why_the_run_failed(
     assert "Connection failed: Cannot resolve the tunnel's host name" in result.output
     assert "Cannot read or update the SSH config file" in result.output
     assert ADDRESS_RECORDED not in result.output
+
+
+def _make_password_file_unreadable(config_manager) -> Path:
+    """Bytes that are no text: unreadable on every system, as a file without
+    read permission is on POSIX."""
+    config_manager.password_file.write_bytes(b"\xff\xfe\xfa")
+    return config_manager.password_file
+
+
+def test_password_file_that_cannot_be_read_is_reported_as_that(connect_env):
+    """Not as "Password not found": a password is stored, and the user is
+    told which file stands in the way and why."""
+    password_file = _make_password_file_unreadable(connect_env)
+
+    result = CliRunner().invoke(cli_module.cli, ["-y"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert f"Cannot read the password file {password_file}" in result.output
+    assert "Password not found" not in result.output
+    # What puts it right follows, with the command at the end of its line
+    assert "cpolar-connect -a default config set-password\n" in result.output
+
+
+def test_status_reports_a_password_file_that_cannot_be_read(connect_env, last_column):
+    """Like a missing password, no reason to show nothing at all: the local
+    settings are shown, under the reason why cpolar was not asked."""
+    password_file = _make_password_file_unreadable(connect_env)
+
+    result = CliRunner().invoke(cli_module.cli, ["status"])
+
+    assert result.exit_code == 0, result.output
+    shown = last_column(result.output)
+    assert f"Cannotreadthepasswordfile{password_file}" in shown
+    assert "cpolar-server" in shown
+
+
+def test_status_json_reports_a_password_file_that_cannot_be_read(connect_env):
+    password_file = _make_password_file_unreadable(connect_env)
+
+    result = CliRunner().invoke(cli_module.cli, ["-f", "json", "status"])
+
+    assert result.exit_code == 0, result.output
+    status = json.loads(result.output)
+    assert status["status"] == "offline"
+    assert status["error"].startswith(
+        f"password_unreadable: Cannot read the password file {password_file}: "
+    )
+    assert status["config"]["ssh_alias"] == "cpolar-server"
+
+
+# --- Errors that nothing expects ------------------------------------------------
+# The command as it is installed (`main`), which the other tests go around:
+# they call `cli` so that such an error fails the test with its traceback.
+
+
+def _fault(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+def _main(monkeypatch, capsys, *args):
+    """Run the installed command with these arguments; (exit status, stdout,
+    stderr)."""
+    monkeypatch.setattr("sys.argv", ["cpolar-connect", *args])
+    with pytest.raises(SystemExit) as exit_:
+        cli_module.main()
+    out, err = capsys.readouterr()
+    return exit_.value.code, out, err
+
+
+def test_error_nothing_expects_is_one_line_with_its_traceback_in_the_log(
+    connect_env, monkeypatch, capsys
+):
+    """A fault of this program. The user gets its kind, its message and
+    where the details are; the traceback is for the log, not the screen."""
+    monkeypatch.setattr(FakeTunnelManager, "get_tunnel_info", _fault)
+
+    status, out, err = _main(monkeypatch, capsys, "status")
+
+    assert status == 1
+    log_file = cli_module._log_file()
+    (line,) = [line for line in out.splitlines() if "Internal error" in line]
+    assert line.endswith(
+        f"Internal error (RuntimeError: boom). The details are in the log file {log_file}"
+    )
+    assert "Traceback" not in out + err
+    log = Path(log_file).read_text(encoding="utf-8")
+    assert "Traceback" in log and "RuntimeError: boom" in log
+
+
+def test_error_nothing_expects_is_reported_as_json_where_json_was_asked_for(
+    connect_env, monkeypatch, capsys
+):
+    """A script that reads the output gets something it can read."""
+    monkeypatch.setattr(FakeTunnelManager, "get_tunnel_info", _fault)
+
+    status, out, _err = _main(monkeypatch, capsys, "-f", "json", "status")
+
+    assert status == 1
+    assert json.loads(out) == {
+        "error": "internal_error: RuntimeError: boom",
+        "log_file": cli_module._log_file(),
+    }
+
+
+def test_error_nothing_expects_starts_on_a_line_of_its_own(
+    connect_env, monkeypatch, capsys
+):
+    """It comes while something is being waited for, more often than not:
+    the line that says what is not the line the error is appended to."""
+    monkeypatch.setattr(FakeSSHManager, "test_ssh_connection", _fault)
+
+    status, out, _err = _main(monkeypatch, capsys, "-y")
+
+    assert status == 1
+    waiting, error = out.splitlines()[-2:]
+    assert "Testing SSH connection" in waiting and "Internal error" not in waiting
+    assert "Internal error (RuntimeError: boom)" in error
+
+
+def test_what_a_command_expects_is_not_called_an_internal_error(
+    connect_env, monkeypatch, capsys
+):
+    """Usage errors are click's to report, and a command's own errors are
+    reported by that command: both pass through with their exit status."""
+    status, out, err = _main(monkeypatch, capsys, "no-such-command")
+    assert status == 2
+    assert "No such command" in err
+
+    status, out, err = _main(monkeypatch, capsys, "-a", "nobody", "status")
+    assert status == 1
+    assert "cpolar-connect -a nobody init" in out
+
+    assert "Internal error" not in out + err
+
+
+def test_server_commands_are_printed_without_anything_after_them(
+    connect_env, monkeypatch
+):
+    """They are copied to a prompt on the server, where a `# ...` after a
+    command is not always a comment (zsh at its prompt passes it on)."""
+    _raise_from_tunnel_lookup(monkeypatch, TunnelNotFoundError("No active tunnel"))
+
+    result = CliRunner().invoke(cli_module.cli, ["-y"])
+
+    assert result.exit_code == 1
+    lines = [line.strip("│ ") for line in result.output.splitlines()]
+    for command in (
+        "sudo systemctl status cpolar",
+        "sudo systemctl start cpolar",
+        "cpolar tcp 22",
+    ):
+        assert command in lines

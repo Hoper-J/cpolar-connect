@@ -4,6 +4,7 @@ Shared fixtures for cpolar-connect tests.
 HTML samples are based on actual cpolar dashboard pages.
 """
 
+import re
 import socket
 import sys
 import threading
@@ -90,20 +91,55 @@ def write_private_key():
     return write
 
 
+@pytest.fixture
+def last_column():
+    """last_column(output) is what the tables in the output show in their
+    last column, with all whitespace removed: a value or a finding that takes
+    several lines reads as one, whichever blank it was broken at."""
+
+    def read(output: str) -> str:
+        rows = [line for line in output.splitlines() if line[:1] in ("│", "|")]
+        cells = [re.split("[│|]", row)[-2] for row in rows]
+        return "".join("".join(cells).split())
+
+    return read
+
+
 class LoopbackServer(paramiko.ServerInterface):
     """Accepts the password "right" and remembers every password it is sent.
 
     With accept_commands it also takes commands to run, and then says nothing
     more: what a server looks like once the connection to it has gone dead.
+    With authorized_keys it offers public key logins as well, and accepts
+    those keys. With offers it says that it takes those ways of logging in
+    and no others ("publickey": a server with password logins switched off,
+    as cloud servers are; "none": it lets everyone in without credentials,
+    as sshd does for an account without a password where that is
+    permitted). It counts the connections that reach it.
     """
 
-    def __init__(self, accept_commands=False):
+    def __init__(self, accept_commands=False, authorized_keys=(), offers=None):
         self.passwords = []
         self.commands = []
+        self.connections = 0
         self._accept_commands = accept_commands
+        self._authorized_keys = [key.asbytes() for key in authorized_keys]
+        self._offers = offers
 
     def get_allowed_auths(self, username):
-        return "password"
+        if self._offers is not None:
+            return self._offers
+        return "publickey,password" if self._authorized_keys else "password"
+
+    def check_auth_none(self, username):
+        if self._offers == "none":
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def check_auth_publickey(self, username, key):
+        if key.asbytes() in self._authorized_keys:
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
 
     def check_auth_password(self, username, password):
         self.passwords.append(password)
@@ -124,16 +160,16 @@ class LoopbackServer(paramiko.ServerInterface):
 @pytest.fixture
 def ssh_server():
     """Start real SSH servers on the loopback interface, each with the host
-    keys it is given: start(keys, accept_commands=False) -> (port, the
-    server's LoopbackServer)."""
+    keys it is given: start(keys, accept_commands=False, authorized_keys=(),
+    offers=None) -> (port, the server's LoopbackServer)."""
     listeners, transports = [], []
 
-    def start(host_keys, accept_commands=False):
+    def start(host_keys, accept_commands=False, authorized_keys=(), offers=None):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(5)
         listeners.append(listener)
-        interface = LoopbackServer(accept_commands)
+        interface = LoopbackServer(accept_commands, authorized_keys, offers)
 
         def serve():
             while True:
@@ -141,6 +177,7 @@ def ssh_server():
                     connection, _address = listener.accept()
                 except OSError:
                     return  # closed by the teardown
+                interface.connections += 1
                 transport = paramiko.Transport(connection)
                 transports.append(transport)
                 for key in host_keys:

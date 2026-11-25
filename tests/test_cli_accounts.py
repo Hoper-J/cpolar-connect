@@ -141,7 +141,7 @@ def test_init_a_creates_account_and_switches(isolated_home):
     assert read_current_account() == "work"
     assert json.loads(cfg_path.read_text())["ssh_host_alias"] == "cpolar-work"
     # The new account is the current one now: the plain command connects it
-    assert "Run 'cpolar-connect' to connect" in r.output
+    assert "To connect: cpolar-connect\n" in r.output
 
 
 def test_init_names_the_account_when_the_plain_command_means_another(
@@ -154,7 +154,7 @@ def test_init_names_the_account_when_the_plain_command_means_another(
     r = _reinit("-a", "work")
 
     assert r.exit_code == 0, r.output
-    assert "Run 'cpolar-connect -a work' to connect" in r.output
+    assert "To connect: cpolar-connect -a work\n" in r.output
 
 
 def test_init_derived_alias_conflict_rejected(isolated_home):

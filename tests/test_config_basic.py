@@ -129,6 +129,49 @@ def test_password_file_created_with_600_even_under_permissive_umask(config_manag
     assert config_manager.password_file.read_text(encoding="utf-8") == "secret"
 
 
+@pytest.mark.parametrize("unreadable", ["a directory", "not text"])
+def test_password_file_that_cannot_be_read_is_an_error_that_names_it(
+    config_manager, unreadable
+):
+    """Not None: every caller would report that no password was found, and
+    the user would never learn that a file stands in the way."""
+    from cpolar_connect.exceptions import PasswordFileError
+
+    password_file = config_manager.password_file
+    config_manager.set_password("user@example.com", "secret")
+    if unreadable == "a directory":
+        password_file.unlink()
+        password_file.mkdir()
+    else:
+        password_file.write_bytes(b"\xff\xfe\xfa")
+
+    with pytest.raises(PasswordFileError) as error:
+        config_manager.get_password("user@example.com")
+
+    message = str(error.value)
+    assert message.startswith(f"Cannot read the password file {password_file}: ")
+    # The reason the system gives, without the path a second time
+    assert message.count(str(password_file)) == 1
+
+
+@pytest.mark.posix_only
+def test_storing_a_password_replaces_a_password_file_that_cannot_be_opened(
+    config_manager,
+):
+    """A file left without permissions can be neither read nor written to.
+    Storing the password again is what the user is told to do about a
+    password file that cannot be read, so it has to work on that file."""
+    import stat
+
+    config_manager.set_password("user@example.com", "old")
+    config_manager.password_file.chmod(0o000)
+
+    config_manager.set_password("user@example.com", "new")
+
+    assert config_manager.get_password("user@example.com") == "new"
+    assert stat.S_IMODE(config_manager.password_file.stat().st_mode) == 0o600
+
+
 @pytest.mark.posix_only
 def test_config_dir_tightened_to_700(config_manager):
     import stat
@@ -278,6 +321,18 @@ def test_cli_config_show_prints_tunnel_names_literally(config_manager, name):
 
     assert result.exit_code == 0, result.output
     assert name in result.output
+
+
+def test_cli_config_show_prints_a_long_key_path_in_full(config_manager, last_column):
+    """A path that does not fit on its line in an 80-column terminal goes on
+    to the next one; cut short with "…" it can be neither read nor copied."""
+    key_path = "~/.ssh/keys/id_ed25519_for_the_lab_server_in_building_three"
+    config_manager.set("ssh.key_path", key_path)
+
+    result = _run("config", "show")
+
+    assert result.exit_code == 0, result.output
+    assert key_path in last_column(result.output)
 
 
 # --- ssh.key_path pointing at the user's own key ------------------------------

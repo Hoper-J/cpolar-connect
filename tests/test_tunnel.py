@@ -321,6 +321,31 @@ class TestTunnelSelection:
         )
         assert info.other_candidates == []
 
+    def test_fault_of_the_program_is_not_a_tunnel_error(self, monkeypatch):
+        """ "Tunnel error: ..." reads as a finding about the dashboard. What
+        the code did not expect is passed on as it is, to be reported as an
+        internal error."""
+
+        class FakeResponse:
+            url = "https://dashboard.cpolar.com/status"
+            text = TWO_MACHINES_HTML
+
+            def raise_for_status(self):
+                pass
+
+        class FakeSession:
+            def get(self, url, timeout=None):
+                return FakeResponse()
+
+        def fault(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        manager = TunnelManager(FakeSession())
+        monkeypatch.setattr(manager, "_find_tunnel", fault)
+
+        with pytest.raises(RuntimeError):
+            manager.get_tunnel_info("ssh")
+
 
 def _debug_dumps(home):
     return list((home / ".cpolar_connect").rglob("tunnel_status_debug_*.html"))
@@ -372,23 +397,37 @@ class TestSelectionWarnings:
 
     def test_other_tunnels_point_at_the_tunnel_name_setting(self):
         (warning,) = selection_warnings(self._info("default", ["ssh"]), "winpc")
-        assert "'default'" in warning and "ssh" in warning
-        assert "cpolar-connect -a winpc config set tunnel.name" in warning
+        assert "'default'" in warning.text and "ssh" in warning.text
+        assert warning.command == (
+            "cpolar-connect -a winpc config set tunnel.name <tunnel name>"
+        )
+        assert warning.hint == f"To choose one: {warning.command}"
 
     def test_tunnels_to_other_ports_are_not_called_ssh_tunnels(self):
         """No tunnel to local port 22 online: the first TCP tunnel is used."""
         (warning,) = selection_warnings(self._info("db", ["web"], False), "winpc")
-        assert "SSH tunnels" not in warning
-        assert "local port 22" in warning
-        assert "'db'" in warning and "web" in warning
-        assert "cpolar-connect -a winpc config set tunnel.name" in warning
+        assert "SSH tunnels" not in warning.text
+        assert "local port 22" in warning.text
+        assert "'db'" in warning.text and "web" in warning.text
+        assert "cpolar-connect -a winpc config set tunnel.name" in warning.command
 
     def test_same_named_tunnels_need_a_rename_not_tunnel_name(self):
         (warning,) = selection_warnings(self._info("ssh", ["ssh"]), "winpc")
-        assert "2 tunnels are named 'ssh'" in warning
-        assert "tcp://1.tcp.cpolar.top:11111" in warning
-        assert "config set tunnel.name" not in warning
+        assert "2 tunnels are named 'ssh'" in warning.text
+        assert "tcp://1.tcp.cpolar.top:11111" in warning.text
+        assert "different name" in warning.hint
+        assert "config set tunnel.name" not in warning.hint
+        assert warning.command is None
 
     def test_both_kinds_are_reported(self):
         warnings = selection_warnings(self._info("ssh", ["ssh", "default"]), "winpc")
         assert len(warnings) == 2
+
+    def test_what_was_found_is_said_apart_from_what_to_do(self):
+        """The finding goes into a line of text or a table cell; a command
+        belongs on a line of its own, where it can be copied whole."""
+        for warning in selection_warnings(
+            self._info("ssh", ["ssh", "default"]), "winpc"
+        ):
+            assert "cpolar-connect" not in warning.text
+            assert not warning.text.endswith(".")

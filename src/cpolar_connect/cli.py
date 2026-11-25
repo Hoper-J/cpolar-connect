@@ -29,7 +29,9 @@ from .config import (
 from .exceptions import (
     AuthenticationError,
     HostKeyChangedError,
+    KeyFileTooOpenError,
     NetworkError,
+    PasswordFileError,
     PasswordLoginUnavailableError,
     ServerUnreachableError,
     SSHError,
@@ -44,6 +46,12 @@ from .ssh import SSHManager, load_private_key
 from .tunnel import TunnelInfo, TunnelManager, selection_warnings
 
 console = Console()
+logger = logging.getLogger(__name__)
+
+# What the run in progress was asked for (the group's ctx.obj: its prompts,
+# its output format). Kept for main(), which reports an error that nothing
+# expected after click's context is gone
+_run: dict = {}
 
 
 def _display_width(text: str) -> int:
@@ -107,6 +115,44 @@ def _setup_logging(config_manager: Optional[ConfigManager] = None):
     handler.setFormatter(fmt)
     root.setLevel(level)
     root.addHandler(handler)
+
+
+def _log_file() -> Optional[str]:
+    """The file this run's log goes to, if logging to a file was set up."""
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RotatingFileHandler):
+            return handler.baseFilename
+    return None
+
+
+def _report_internal_error(error: Exception) -> None:
+    """Report an error that no command expected: a fault of this program.
+
+    The user gets one line: the kind of error, its message, and where the
+    details are. The traceback is for whoever looks into it, and goes to
+    the log.
+    """
+    kind = type(error).__name__
+    log_file = _log_file()
+    if log_file is not None:
+        # CRITICAL: written whatever log level the account has set, since
+        # the user is told to look for it there
+        logger.critical("Unexpected error", exc_info=error)
+
+    if _run.get("output_format") == "json":
+        data = {"error": f"internal_error: {kind}: {error}"}
+        if log_file is not None:
+            data["log_file"] = log_file
+        print(json.dumps(data))
+        return
+
+    if log_file is not None:
+        message = _("error.internal_logged", kind=kind, error=error, log=log_file)
+    else:
+        message = _("error.internal", kind=kind, error=error)
+    # The run's own prompts know of a spinner line that was left open
+    prompts = _run.get("prompts") or Prompts()
+    prompts.log_error(message)
 
 
 def _account_callback(ctx, param, value):
@@ -181,17 +227,23 @@ def _verify_cpolar_credentials(
         return True
     except AuthenticationError:
         return False
+    finally:
+        # The login of a check: not one to leave open on cpolar's side
+        # (logout does nothing after a login that failed)
+        auth.logout()
 
 
 def _print_server_hint(p: Prompts, intro_key: str = "tunnel.server_hint") -> None:
-    """Tell the user which commands to run on the server to bring up cpolar."""
+    """Tell the user which commands to run on the server to bring up cpolar.
+
+    Each on a line of its own with nothing after it, to be copied to a
+    prompt as it stands. What it is for is said by the line above.
+    """
     p.log_hint(_(intro_key))
-    for key in (
-        "doctor.cmd.server.status",
-        "doctor.cmd.server.start",
-        "doctor.cmd.server.tunnel",
-    ):
+    for key in ("doctor.cmd.server.status", "doctor.cmd.server.start"):
         p.log_hint(f"  {_(key)}")
+    p.log_hint(_("hint.manual_tunnel"))
+    p.log_hint(f"  {_('doctor.cmd.server.tunnel')}")
 
 
 def _print_tunnel_name_hint(p: Prompts, account: str) -> None:
@@ -241,6 +293,10 @@ def _print_remedy(
                 )
             )
         p.log_hint(_("hint.host_key_changed", account=account))
+    elif isinstance(error, KeyFileTooOpenError):
+        p.log_hint(_("hint.ssh_key_too_open", command=error.command))
+    elif isinstance(error, PasswordFileError):
+        p.log_hint(_("hint.password_unreadable", account=account))
     elif isinstance(error, PasswordLoginUnavailableError):
         p.log_hint(
             _(
@@ -309,9 +365,11 @@ def _connect_command(account: str) -> str:
 
 
 def _warn_ambiguous_tunnel(p: Prompts, tunnel_info, account: str) -> None:
-    """Several machines share this cpolar account: say which tunnel was used."""
+    """Several machines share this cpolar account: say which tunnel was used,
+    and on a line of its own what to do about it."""
     for warning in selection_warnings(tunnel_info, account):
-        p.log_warn(warning)
+        p.log_warn(warning.text)
+        p.log_hint(warning.hint)
 
 
 def _display_value(value) -> str:
@@ -359,7 +417,13 @@ def _run_connect(ctx):
         sys.exit(1)
 
     # Check password availability
-    password = config_manager.get_password(config.username)
+    try:
+        password = config_manager.get_password(config.username)
+    except PasswordFileError as e:
+        # Not "no password": said as it is, with what puts it right
+        p.log_error(str(e))
+        _print_remedy(p, e, config_manager.account)
+        sys.exit(1)
     if not password:
         p.log_error(_("auth.password_required", account=config_manager.account))
         sys.exit(1)
@@ -447,6 +511,17 @@ def _run_connect(ctx):
             if existing_result is not None:
                 p.spinner_done(_("ssh.key_uploaded_via_existing"))
             else:
+                # The server password is the other way to get the key
+                # installed, where the server takes one. It is asked first:
+                # a password typed for a server that takes none comes to
+                # nothing, and the user is told what does work instead
+                try:
+                    ssh_manager.require_password_login(
+                        tunnel_info.hostname, tunnel_info.port
+                    )
+                except PasswordLoginUnavailableError:
+                    p.spinner_done(_("ssh.existing_keys_not_accepted"), success=False)
+                    raise
                 p.spinner_done(_("ssh.existing_keys_failed"), success=False)
                 server_password = p.password(
                     _("prompts.enter_server_password", user=config.server_user)
@@ -541,6 +616,8 @@ def cli(ctx, yes, output_format, quiet):
     ctx.obj["output_format"] = output_format
     ctx.obj["quiet"] = quiet
     ctx.obj["prompts"] = Prompts(skip_confirm=yes, quiet=quiet)
+    global _run
+    _run = ctx.obj
 
     # Configure logging as early as possible
     _setup_logging()
@@ -912,7 +989,9 @@ def config_show(ctx):
                 title=_("config.title"), show_header=True, header_style="bold magenta"
             )
             table.add_column(_("config.column_setting"), style="cyan", width=20)
-            table.add_column(_("config.column_value"), style="white")
+            # A value that does not fit goes on to the next line; the
+            # default would cut a long path short with "…"
+            table.add_column(_("config.column_value"), style="white", overflow="fold")
 
             # Add rows
             yes_no = _("prompts.yes") if data["auto_connect"] else _("prompts.no")
@@ -965,6 +1044,74 @@ def config_path(ctx):
     p: Prompts = ctx.obj["prompts"]
     p.log(f"{_('config.config_file')}: {config_manager.config_path}")
     p.log(f"{_('config.logs_dir')}: {config_manager.logs_path}")
+
+
+@config.command("set-password")
+@account_option
+@click.help_option("--help", "-h", help="Show help / 显示帮助")
+@click.pass_context
+def config_set_password(ctx):
+    """Store the cpolar password / 保存 cpolar 密码
+
+    Asks for the password alone (the input is hidden) and checks it with
+    cpolar before storing it: for a password that was never stored, was
+    changed on cpolar's side, or whose file cannot be read
+    / 只询问密码（输入不回显），先向 cpolar 校验再保存：
+    用于从未保存过密码、在 cpolar 那边改过密码、或密码文件读不出来的情况
+    """
+    config_manager = _get_config_manager(ctx)
+    p: Prompts = ctx.obj["prompts"]
+
+    if not config_manager.config_exists():
+        p.log_error(_("cli.no_config", account=config_manager.account))
+        sys.exit(1)
+    try:
+        config = config_manager.get_config()
+    except ConfigError as e:
+        p.log_error(_("error.config", error=e))
+        sys.exit(1)
+
+    password = p.password(_("cli.enter_password"))
+    if password is None:
+        p.outro_cancel(_("prompts.cancelled"))
+        return
+    if not password:
+        p.log_error(_("error.password_empty"))
+        sys.exit(1)
+
+    # Checked with the login the account uses. A password that cpolar
+    # rejects is not stored: it would replace one that may still work, and
+    # every later connection would fail on it
+    p.spinner_message(_("prompts.verifying_account"))
+    try:
+        verified = _verify_cpolar_credentials(
+            config.username, password, base_url=config.base_url
+        )
+    except NetworkError as e:
+        # Being offline is no reason to refuse (`init` stores it then as
+        # well), but the user is told that nobody checked
+        p.spinner_done(_("prompts.network_warning"), success=False)
+        p.log_warn(str(e))
+        verified = None
+    else:
+        if not verified:
+            p.spinner_done(_("prompts.account_invalid"), success=False)
+            p.log_error(_("error.password_rejected", username=config.username))
+            sys.exit(1)
+        p.spinner_done(_("prompts.account_verified"))
+
+    try:
+        config_manager.set_password(config.username, password)
+    except ConfigError as e:
+        p.log_error(_("error.config", error=e))
+        sys.exit(1)
+
+    if verified is None:
+        p.log_warn(_("warning.password_stored_unverified"))
+    else:
+        p.log_success(_("info.password_stored", account=config_manager.account))
+    if os.environ.get("CPOLAR_PASSWORD"):
+        p.log_warn(_("warning.env_password_overrides"))
 
 
 @config.command("clear-password")
@@ -1180,15 +1327,36 @@ def set_language(ctx, lang):
 
 
 @cli.command("doctor")
+@click.option(
+    "--no-ssh",
+    is_flag=True,
+    help="Do not open an SSH connection to the server / 不实际连接服务器的 SSH",
+)
 @account_option
 @click.help_option("--help", "-h", help="Show help / 显示帮助")
 @click.pass_context
-def doctor_cmd(ctx):
-    """Diagnose connection issues / 诊断连接问题"""
+def doctor_cmd(ctx, no_ssh):
+    """Diagnose connection issues / 诊断连接问题
+
+    The last checks open an SSH connection to the server and try to log in
+    (nothing is changed there or here); --no-ssh leaves them out
+    / 最后几项会实际连一次服务器的 SSH 并尝试登录（两边都不做任何改动），
+    --no-ssh 可以跳过
+    """
     from .doctor import Doctor
 
-    doctor = Doctor(config_manager=_get_config_manager(ctx))
-    success = doctor.run()
+    doctor = Doctor(
+        config_manager=_get_config_manager(ctx),
+        log_file=_log_file(),
+        try_ssh=not no_ssh,
+    )
+    if ctx.obj["output_format"] == "json":
+        # For scripts: the findings, and nothing else on the output
+        doctor.diagnose()
+        print(json.dumps(doctor.to_dict(), indent=2))
+        success = not doctor.has_error
+    else:
+        success = doctor.run()
 
     if not success:
         sys.exit(1)
@@ -1236,7 +1404,11 @@ def status_cmd(ctx):
         print(json.dumps(data, indent=2))
 
     def _render(
-        config, tunnel_info=None, local_only=False, reason_msg: Optional[str] = None
+        config,
+        tunnel_info=None,
+        local_only=False,
+        reason_msg: Optional[str] = None,
+        tunnel_state: Optional[str] = None,
     ):
         mode = _("status.mode.remote") if not local_only else _("status.mode.local")
         title = _("status.title")
@@ -1252,7 +1424,8 @@ def status_cmd(ctx):
 
         table = Table(show_header=True, header_style="bold magenta")
         table.add_column(_("status.column.field"), style="cyan", width=22)
-        table.add_column(_("status.column.value"), style="white")
+        # Folded, not cut short: see `config show`
+        table.add_column(_("status.column.value"), style="white", overflow="fold")
         table.add_row(_("status.field.account"), escape(config_manager.account))
         if tunnel_info is not None:
             table.add_row(_("status.field.tunnel_name"), escape(tunnel_info.name))
@@ -1260,7 +1433,12 @@ def status_cmd(ctx):
             table.add_row(_("status.field.host"), escape(tunnel_info.hostname))
             table.add_row(_("status.field.port"), str(tunnel_info.port))
         else:
-            table.add_row(_("status.field.tunnel"), _("status.tunnel.unknown"))
+            # Without a login nothing is known of the tunnel. After one, the
+            # caller says what was found: the user is not sent off to look
+            # at a password that is in order
+            table.add_row(
+                _("status.field.tunnel"), tunnel_state or _("status.tunnel.unknown")
+            )
             table.add_row(_("status.field.host"), "-")
             table.add_row(_("status.field.port"), "-")
         table.add_row(_("status.field.ssh_alias"), escape(config.ssh_host_alias))
@@ -1277,7 +1455,16 @@ def status_cmd(ctx):
 
     try:
         config = config_manager.get_config()
-        password = config_manager.get_password(config.username)
+        try:
+            password = config_manager.get_password(config.username)
+        except PasswordFileError as e:
+            # A password file that cannot be read. As without a password,
+            # what is known locally is shown, under the reason
+            if output_format == "json":
+                _output_json(config, online=False, error=f"password_unreadable: {e}")
+            else:
+                _render(config, tunnel_info=None, local_only=True, reason_msg=str(e))
+            return
         if not password:
             # 无密码：离线展示
             if output_format == "json":
@@ -1326,9 +1513,28 @@ def status_cmd(ctx):
             if output_format == "json":
                 _output_json(config, online=False, error=f"tunnel_not_found: {e}")
             else:
-                _render(config, tunnel_info=None, local_only=True, reason_msg=str(e))
+                _render(
+                    config,
+                    tunnel_info=None,
+                    local_only=True,
+                    reason_msg=str(e),
+                    tunnel_state=_("status.tunnel.not_online"),
+                )
                 _print_remedy(p, e, config_manager.account)
-        except (TunnelError, NetworkError) as e:
+        except TunnelError as e:
+            # The dashboard answered and could not be read (a session that
+            # expired, an address that makes no sense): not the network
+            if output_format == "json":
+                _output_json(config, online=False, error=f"tunnel_failed: {e}")
+            else:
+                _render(
+                    config,
+                    tunnel_info=None,
+                    local_only=True,
+                    reason_msg=_("status.tunnel_failed", error=str(e)),
+                    tunnel_state=_("status.tunnel.not_read"),
+                )
+        except NetworkError as e:
             if output_format == "json":
                 _output_json(config, online=False, error=f"network_failed: {e}")
             else:
@@ -1337,6 +1543,7 @@ def status_cmd(ctx):
                     tunnel_info=None,
                     local_only=True,
                     reason_msg=_("status.network_failed", error=str(e)),
+                    tunnel_state=_("status.tunnel.not_read"),
                 )
         finally:
             try:
@@ -1353,8 +1560,18 @@ def status_cmd(ctx):
 
 
 def main():
-    """Entry point for the CLI"""
-    cli()
+    """Entry point for the CLI.
+
+    The commands deal with the errors they expect. What is left is a fault
+    of this program, and ends here instead of in a traceback on the screen
+    (click has dealt with usage errors and Ctrl-C by then). Tests call
+    `cli` and go around this: there, such an error is to fail the test.
+    """
+    try:
+        cli()
+    except Exception as e:
+        _report_internal_error(e)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -136,7 +136,7 @@ Interactive setup wizard (3 steps):
 │  Ports:       8888
 │  Auto connect: Yes
 │
-└ Setup complete! Run 'cpolar-connect' to connect.
+└ Configuration complete! To connect: cpolar-connect
 ```
 
 #### 2️⃣ Connect to Server
@@ -209,6 +209,17 @@ Shows current tunnel address, SSH configuration, etc. (without connecting):
 | Auto Connect | Yes |
 | Forward Ports | 8888 |
 
+`cpolar-connect -f json status` prints JSON, for scripts. When no tunnel could be found, `status` is `offline` and the `error` field says why; the word before the colon is fixed:
+
+| `error` starts with | Meaning |
+|------|------|
+| `auth_missing` | No password |
+| `password_unreadable` | The password file cannot be read |
+| `auth_failed` | The login was rejected |
+| `tunnel_not_found` | No tunnel is online, or not the one named by `tunnel.name` |
+| `tunnel_failed` | The dashboard could not be read (a session that expired, say) |
+| `network_failed` | Network failure |
+
 ## 🔒 Password Management
 
 ### Option 1: Save During Init (Recommended)
@@ -222,6 +233,13 @@ cpolar-connect
 
 ### Option 3: Provide via Environment Variable
 Press Enter to skip password during init, then provide it via the `CPOLAR_PASSWORD` environment variable before connecting.
+
+### Storing or Replacing the Password Later
+```bash
+cpolar-connect config set-password
+```
+
+Asks for the password alone (the input is hidden) and checks it with cpolar before storing it: a password that is rejected is not stored, and the one stored before is left as it is. For a password that was skipped during init, was changed on cpolar's website, or whose file is damaged; `init` need not be run again.
 
 ## 🛡️ Host Key Verification
 
@@ -252,7 +270,7 @@ cpc account remove work   # Remove an account (also cleans its SSH config block)
 - Account resolution priority: `-a` flag > `CPOLAR_ACCOUNT` env var > current account > `default`
 - Legacy single-account configs migrate automatically into the `default` account on first run — no action needed
 - Note: `CPOLAR_PASSWORD` applies to ALL accounts; unset it if accounts use different passwords
-- When several machines share one cpolar account, set `tunnel.name` per account (e.g. `cpc -a work config set tunnel.name ssh`); otherwise every account connects to the first SSH tunnel (a warning is shown when there are several). Two machines whose tunnels share a name cannot be told apart by `tunnel.name`: rename the tunnel in one machine's cpolar configuration
+- When several machines share one cpolar account, set `tunnel.name` per account (e.g. `cpc -a work config set tunnel.name ssh`); otherwise every account connects to the first SSH tunnel (a warning is shown when there are several, and `cpolar-connect doctor` points out an account without one). Two machines whose tunnels share a name cannot be told apart by `tunnel.name`: rename the tunnel in one machine's cpolar configuration
 - Known limitation: PyPI hosts an unrelated `cpc` package (competitive programming tool). If you have it installed, pipx/uv tool installs of this tool need `--force` due to the command name clash; the primary `cpolar-connect` entry is unaffected
 
 ## 📚 Use Cases
@@ -305,16 +323,47 @@ When encountering issues, use the built-in diagnostic tool for quick troubleshoo
 cpolar-connect doctor
 ```
 
-| Check Item | Description |
-|------------|-------------|
-| Configuration | Config file integrity |
-| Password | Whether password is saved |
-| Network | Network connectivity |
-| SSH Keys | Private/public key existence |
-| SSH Config | ~/.ssh/config entry |
-| Cpolar Auth | Account verification |
-| Tunnel Status | Active tunnel detection |
-| Tunnel DNS | Whether the tunnel's host name resolves on this network |
+| Check Item | `id` | Description |
+|------------|------|-------------|
+| Configuration file | `config` | Whether the config file can be read and is complete |
+| Password storage | `password` | Whether there is a cpolar password |
+| Network connectivity | `network` | Whether the cpolar dashboard the account logs in to (`cpolar.base_url`) can be reached |
+| SSH private key | `ssh_key` | Whether the private key can be used (the first connection creates it if there is none yet) |
+| SSH public key | `ssh_public_key` | Whether the public key file exists |
+| SSH config | `ssh_config` | Whether `~/.ssh/config` can be read |
+| Server host key | `host_key` | Whether the server's host key is on record |
+| SSH command | `ssh_command` | Whether this machine has an `ssh` command |
+| Cpolar authentication | `cpolar_auth` | Whether the login to cpolar works |
+| Tunnel status | `tunnel` | Whether a tunnel is online (the one named by `tunnel.name`, if that is set) |
+| Tunnel DNS | `tunnel_dns` | Whether the tunnel's host name resolves on this network |
+| SSH server | `ssh_server` | Whether the SSH service behind the tunnel answers, and whether its host key is the one on record |
+| Key login | `ssh_login` | Whether the server accepts this machine's key; if not yet, whether a first connection can install it |
+
+These 13 rows are there on every run, in this order. A "Tunnel selection" row (`tunnel_selection`) appears only when there is something to say: several tunnels on one cpolar account, tunnels of the same name, or several accounts on one login without `tunnel.name`.
+
+- `OK`: in order. `WARN`: does not stand in the way of a connection, but worth knowing. `FAIL`: connecting cannot work as things are (the command exits with status 1). `SKIP`: the check was not made, and the details say what it lacked ("needs the cpolar password", say); it is no finding and does not affect the exit status.
+- What to do is listed below the table, every command on a line of its own, where it can be copied whole.
+- The last two checks open an SSH connection to the server and try to log in, and change nothing on either side: a host key that is not on record yet is not recorded, and no key is installed. When the server does not accept this machine's key yet, up to two more connections find out what a first connection would install it with: another key on this machine that the server accepts, the server password, or neither (a `FAIL` then, with the ways out).
+- `cpolar-connect doctor --no-ssh` leaves these two checks out and opens no SSH connection to the server.
+- A check shown as "could not be completed (an internal error of the program)" is a fault of the program, not of your setup; the details are in the log file named below the table.
+
+`cpolar-connect -f json doctor` prints JSON, for scripts, with the exit status of the table output:
+
+```json
+{
+  "account": "default",
+  "result": "warnings",
+  "ssh_tested": true,
+  "checks": [
+    {"id": "config", "status": "ok", "name": "Configuration file", "message": "Configuration is valid"}
+  ],
+  "advice": [
+    {"text": "Connect once: the first connection installs the key", "commands": ["cpolar-connect -a default"]}
+  ]
+}
+```
+
+Scripts go by `result` (`ok` / `warnings` / `errors`) and by each check's `id` and `status` (`ok` / `warning` / `error` / `skipped`), which do not follow the interface language; `name`, `message` and `advice` are for people. `ssh_tested` says whether the server's SSH was reached in this run. The output is plain ASCII: text in other scripts is escaped as `\uXXXX`, which every JSON parser turns back.
 
 ## ❓ FAQ
 

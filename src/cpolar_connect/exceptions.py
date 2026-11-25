@@ -15,6 +15,13 @@ class ConfigError(CpolarConnectError):
     pass
 
 
+class PasswordFileError(ConfigError):
+    """The stored cpolar password cannot be read. That is not "no password":
+    the file stands in the way, and storing the password again replaces it"""
+
+    pass
+
+
 class AuthenticationError(CpolarConnectError):
     """Authentication and login errors"""
 
@@ -57,6 +64,16 @@ class HostKeyChangedError(SSHError):
     """Server host key differs from the recorded one (possible MITM)"""
 
     pass
+
+
+class KeyFileTooOpenError(SSHError):
+    """Other users can read the private key file, so `ssh` refuses to use it"""
+
+    def __init__(self, message: str, command: str):
+        super().__init__(message)
+        # The command that puts it right. Kept out of the message: shown on
+        # a line of its own, it can be copied whole
+        self.command = command
 
 
 class KeyInstallError(SSHError):
