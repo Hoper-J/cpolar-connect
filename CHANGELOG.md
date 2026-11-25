@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.2] - 2026-11-25
 
 ### ✨ 新特性 / New Features
 - `doctor` 会实际连一次服务器的 SSH：隧道另一端有没有 SSH 服务、主机密钥是否与记录一致、服务器是否接受本机的密钥，用的是连接流程自己的那套检测。诊断不做任何改动：尚未记录的主机密钥不会被记录。此前登录、隧道、域名解析都正常而 SSH 不通时，`doctor` 仍然显示一切正常 / `doctor` now tries the SSH connection itself: whether an SSH service answers behind the tunnel, whether its host key is the one on record, whether the server accepts this machine's key, all by the connect flow's own test. The diagnosis changes nothing: a host key that is not on record yet is not recorded. Until now `doctor` reported that all was well when login, tunnel and name resolution were in order and SSH was not
